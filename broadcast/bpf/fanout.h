@@ -1,3 +1,36 @@
+// Opcode 9 carries a fresh random token in the unused publish offset.
+// The owner serializes admission before advancing the partition cursor.
+struct publish_key {
+    __be64 token;
+    __be32 ip, id;
+    __be16 port;
+    __u16 vpid;
+    __u32 reserved;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65536);
+    __type(key, struct publish_key);
+    __type(value, __u64);
+} admitted SEC(".maps");
+
+static __always_inline int admit(struct event *e, __u32 vpid, __u64 next)
+{
+    struct publish_key k = { .token=e->req.offset, .ip=e->ip, .id=e->req.id,
+                             .port=e->port, .vpid=vpid };
+    if (!k.token)
+        return -1;
+    __u64 *prior = bpf_map_lookup_elem(&admitted,&k);
+    if (prior) {
+        e->req.offset = bpf_cpu_to_be64(*prior);
+        return 0;
+    }
+    if (bpf_map_update_elem(&admitted,&k,&next,BPF_NOEXIST))
+        return -1;
+    e->req.op = 1;
+    return 1;
+}
+
 // One immutable handoff per live publish. TC must not re-read consumer
 // slots: another FETCH could replace them before this packet reaches TC.
 struct ticket {

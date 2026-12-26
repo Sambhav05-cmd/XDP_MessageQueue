@@ -1,9 +1,0 @@
-{
-  "interface": "eth0",
-  "data_dir": "data",
-  "ip": "192.0.2.10",
-  "partitions": [4, 4],
-  "mode": "broker",
-  "interval_ms": 2000,
-  "hot_pps": 50000
-}

@@ -72,7 +72,7 @@ func TestShardRecovery(t *testing.T) {
 	}
 	parts := shard{{0, 0}: a, {1, 0}: b}
 	event := func(topic, op, offset, payload byte) []byte {
-		data := make([]byte, 87)
+		data := make([]byte, eventSize)
 		data[6], data[21], data[22], data[23] = op, offset, topic, payload
 		return data
 	}

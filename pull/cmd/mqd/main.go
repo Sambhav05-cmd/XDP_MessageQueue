@@ -28,8 +28,14 @@ func check(err error) {
 type partitionID struct{ topic, number byte }
 type shard map[partitionID]*partition
 
+// The broadcast build uses the same broker with a different BPF object.
+var brokerObject = "mq.o"
+
+const eventSize = 6 + len(frame{}) + 10
+const broadcastEventSize = 6 + len(frame{}) + 8*10
+
 func (parts shard) consume(b []byte) error {
-	if len(b) != 6+len(frame{}) {
+	if len(b) != eventSize && len(b) != broadcastEventSize {
 		return fmt.Errorf("bad event size %d", len(b))
 	}
 	peer := netip.AddrPortFrom(netip.AddrFrom4([4]byte(b[:4])), order.Uint16(b[4:6]))
@@ -39,7 +45,15 @@ func (parts shard) consume(b []byte) error {
 	if p == nil {
 		return fmt.Errorf("unexpected partition %v", id)
 	}
-	if err := p.handle(peer, f, time.Now()); err != nil {
+	var sent [8]key
+	n := 0
+	for recipients := b[87:]; len(recipients) > 0; recipients = recipients[10:] {
+		if port := order.Uint16(recipients[4:6]); port != 0 {
+			sent[n] = key{netip.AddrPortFrom(netip.AddrFrom4([4]byte(recipients[:4])), port), order.Uint32(recipients[6:10])}
+			n++
+		}
+	}
+	if err := p.handleEvent(peer, f, time.Now(), sent[:n]); err != nil {
 		return fmt.Errorf("partition %v: %w", id, err)
 	}
 	return nil
@@ -56,7 +70,7 @@ func worker(cpu int, r *ringbuf.Reader, parts shard, ready chan<- struct{}) {
 		for _, p := range parts {
 			p.expire(now)
 			for _, w := range p.waiting {
-				if deadline.IsZero() || w.deadline.Before(deadline) {
+				if !w.deadline.IsZero() && (deadline.IsZero() || w.deadline.Before(deadline)) {
 					deadline = w.deadline
 				}
 			}
@@ -118,10 +132,16 @@ func layout(args []int) ([]topicRange, error) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "-bench" {
+		check(runLatency(os.Args[2:]))
+		return
+	}
 	cfg, err := configuration(os.Args[1:])
 	check(err)
 	iface, err := net.InterfaceByName(cfg.Interface)
-	check(err)
+	if err != nil {
+		log.Fatalf("lookup interface %q: %v. Check ip -br -4 addr or use sudo ./run-local.sh for the sample config", cfg.Interface, err)
+	}
 	ip, err := netip.ParseAddr(cfg.IP)
 	check(err)
 	var allowed unix.CPUSet
@@ -142,11 +162,25 @@ func main() {
 			log.Print(err)
 		}
 	}
-	spec, err := ebpf.LoadCollectionSpec("mq.o")
+	spec, err := ebpf.LoadCollectionSpec(brokerObject)
 	check(err)
 	check(spec.Variables["broker_ip"].Set(order.Uint32(ip.AsSlice())))
 
 	check(spec.Variables["mode"].Set(mode))
+	check(spec.Variables["delivery"].Set(deliveries[cfg.Delivery]))
+	check(spec.Variables["broker_ifindex"].Set(uint32(iface.Index)))
+	if mask := spec.Variables["lan_mask"]; mask != nil {
+		addresses, err := iface.Addrs()
+		check(err)
+		for _, a := range addresses {
+			network, ok := a.(*net.IPNet)
+			if ok && network.IP.Equal(net.IP(ip.AsSlice())) && len(network.Mask) == 4 {
+				check(mask.Set(order.Uint32(network.Mask)))
+				log.Printf("broadcast on-link fallback network=%s", network)
+				break
+			}
+		}
+	}
 	check(resizeCPUMaps(spec))
 	coll, err := ebpf.NewCollection(spec)
 	check(err)
@@ -154,6 +188,7 @@ func main() {
 	ready := make(chan struct{})
 	var workers []workerInfo
 	shards := make(map[int]shard)
+	api := make(progressAPI)
 	if mode == 0 {
 		check(prepareDir(cfg.DataDir))
 	}
@@ -167,11 +202,14 @@ func main() {
 			if shards[cpu] == nil {
 				shards[cpu] = make(shard)
 			}
-			p := &partition{topic: byte(id), number: byte(i), waiting: make(map[key]poll), send: send}
+			p := &partition{delivery: cfg.Delivery, logFetches: cfg.LogFetches, topic: byte(id), number: byte(i), waiting: make(map[key]poll), send: send}
 			file, err := p.recoverLog(cfg.DataDir)
 			check(err)
 			defer file.Close()
-			shards[cpu][partitionID{p.topic, p.number}] = p
+			pid := partitionID{p.topic, p.number}
+			p.progress = &progress{dir: cfg.DataDir, part: pid, tail: uint64(len(p.log))}
+			api[pid] = p.progress
+			shards[cpu][pid] = p
 			check(coll.Maps["owners"].Put(vpid, uint32(cpu)))
 			check(coll.Maps["offsets"].Put(vpid, [8]uint64{uint64(len(p.log))}))
 			workers = append(workers, workerInfo{cpu})
@@ -180,6 +218,9 @@ func main() {
 	}
 	if mode == 0 {
 		check(syncDir(cfg.DataDir))
+		srv, err := api.listen(sock.LocalAddr().String())
+		check(err)
+		defer srv.Close()
 	}
 	var readers []*ringbuf.Reader
 	var running sync.WaitGroup
@@ -194,11 +235,22 @@ func main() {
 	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	l, err := link.AttachXDP(link.XDPOptions{Program: coll.Programs["ingest"], Interface: iface.Index})
+	opts := link.XDPOptions{Program: coll.Programs["ingest"], Interface: iface.Index}
+	if brokerObject == "broadcast.o" {
+		if mode != 0 || cfg.Delivery == "userspace" {
+			log.Fatal("broadcast requires broker mode with polling or registry")
+		}
+		tc, err := link.AttachTCX(link.TCXOptions{Interface: iface.Index, Program: coll.Programs["replicate"], Attach: ebpf.AttachTCXIngress})
+		check(err)
+		defer tc.Close()
+		opts.Flags = link.XDPGenericMode
+		log.Print("broadcast enabled: generic XDP + TCX ingress, up to 8 kernel copies per publish")
+	}
+	l, err := link.AttachXDP(opts)
 	check(err)
 
-	log.Printf("ready mode=%s", cfg.Mode)
-	monitor(stop, coll.Maps["stats"], total, workers, cpus, cfg)
+	log.Printf("ready mode=%s delivery=%s", cfg.Mode, cfg.Delivery)
+	monitor(stop, coll.Maps["stats"], total, workers, cpus, cfg, coll.Maps["fanout_stats"])
 	check(l.Close())
 	for _, r := range readers {
 		check(r.Flush())

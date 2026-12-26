@@ -1,4 +1,6 @@
-# Future project • Push-based work queue
+# Design notes • Push-based work queue
+
+See the [implemented push version](../push/README.md) for the actual journal, pending list and ACK rules.
 
 A RabbitMQ-style competing-consumer experiment alongside the [XDP-MQ range-fetch design](xdp-mq-architecture.md). Each publish goes immediately to one eligible consumer and also to a userspace logging worker. A consumer ACK confirms processing of that delivery.
 

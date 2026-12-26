@@ -3,6 +3,7 @@ package main
 import (
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -11,7 +12,11 @@ import (
 )
 
 func TestPlacement(t *testing.T) {
-	cfg, err := configuration([]string{"-config", "../../mq.json"})
+	path := t.TempDir() + "/mq.json"
+	if err := os.WriteFile(path, []byte(`{"interface":"eth0","ip":"192.0.2.10","partitions":[4,4],"hot_pps":50000}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := configuration([]string{"-config", path})
 	if err != nil || cfg.Hot != 50000 || len(cfg.Partitions) != 2 {
 		t.Fatal(cfg, err)
 	}
@@ -50,7 +55,15 @@ func TestClient(t *testing.T) {
 			t.Error(err)
 		}
 	}}
-	file, err := p.recoverLog(t.TempDir())
+	dir := t.TempDir()
+	p.progress = &progress{dir: dir}
+	api := progressAPI{partitionID{}: p.progress}
+	srv, err := api.listen(sock.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	file, err := p.recoverLog(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +105,14 @@ func TestClient(t *testing.T) {
 	}
 	run("produce", "offset=0")
 	run("consume", "hello")
+	run("consume", "offset=0", "--consumer-id", "7")
+	run("position", "requested_next=1 committed_next=0", "--consumer-id", "7")
+	run("commit", "committed_next=1", "--consumer-id", "7", "--offset", "1")
+	run("produce", "offset=1")
+	run("consume", "offset=1", "--consumer-id", "7", "--auto-commit")
+	run("position", "requested_next=2 committed_next=2", "--consumer-id", "7")
+	run("consume", "empty offset=2", "--consumer-id", "8", "--count", "5", "--wait-ms", "0", "--auto-commit")
+	run("position", "requested_next=5 committed_next=2", "--consumer-id", "8")
 	run("poll", "received=3/3", "--count", "3")
 	run("echo", "received=3/3", "--count", "3")
 }

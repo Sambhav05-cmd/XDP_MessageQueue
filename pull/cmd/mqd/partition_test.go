@@ -156,7 +156,7 @@ func TestRun(t *testing.T) {
 
 		r.SetDeadline(time.Now().Add(time.Second))
 		rec, err := r.Read()
-		if err != nil || len(rec.RawSample) != 87 || rec.RawSample[6] != op || rec.RawSample[7] != byte(target%2) || order.Uint64(rec.RawSample[14:]) != []uint64{0, 1, 0, 0, 0}[i] {
+		if err != nil || len(rec.RawSample) != eventSize || rec.RawSample[6] != op || rec.RawSample[7] != byte(target%2) || order.Uint64(rec.RawSample[14:]) != []uint64{0, 1, 0, 0, 0}[i] {
 			t.Fatalf("ring event %v %v", rec, err)
 		}
 		if err := parts.consume(rec.RawSample); err != nil {

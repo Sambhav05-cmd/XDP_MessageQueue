@@ -1,0 +1,11 @@
+{
+  "interface": "wlo1",
+  "data_dir": "../data",
+  "ip": "192.168.1.13",
+  "partitions": [1],
+  "mode": "broker",
+  "delivery": "polling",
+  "log_fetches": false,
+  "interval_ms": 2000,
+  "hot_pps": 50000
+}

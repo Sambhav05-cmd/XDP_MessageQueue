@@ -11,6 +11,7 @@ static int ncopy, present;
 #define bpf_map_update_elem(m,k,v,f) put(m,k,v)
 #define bpf_map_delete_elem(m,k) (present=0)
 #define bpf_loop(n,cb,arg,flags) do {for (__u32 j=0;j<(n);j++) if(cb(j,arg))break;}while(0)
+#define bpf_fib_lookup(ctx,f,n,flags) 7
 #define bpf_ktime_get_ns() 5
 #define bpf_get_prandom_u32() 123
 #define bpf_skb_load_bytes(s,o,p,n) (__builtin_memcpy(p,packet,n),0)
@@ -20,17 +21,26 @@ static int ncopy, present;
 const volatile __u32 delivery = POLLING;
 const volatile __u32 broker_ip = 0x0a000002;
 const volatile __u32 broker_ifindex = 7;
+const volatile __u32 lan_mask = 0xffffff00;
+static struct publish_key previous;
+static __u64 prior_offset;
 static struct consumer slots[SLOTS];
 static struct totals total;
 static struct batch saved;
 static struct ticket token;
 static void *lookup(void *m,const void *k){
+    if(m==&admitted && !__builtin_memcmp(&previous,k,sizeof(previous)))return &prior_offset;
     if(m==&consumers && *(__u32 *)k<SLOTS)return &slots[*(__u32 *)k];
     if(m==&fanout_stats)return &total;
     if(m==&handoffs && present && !__builtin_memcmp(&token,k,sizeof(token)))return &saved;
     return 0;
 }
 static int put(void *m,const void *k,const void *v){
+    if(m==&admitted){
+        __builtin_memcpy(&previous,k,sizeof(previous));
+        __builtin_memcpy(&prior_offset,v,sizeof(prior_offset));
+        return 0;
+    }
     if(m!=&handoffs||present)return -1;
     __builtin_memcpy(&token,k,sizeof(token));
     __builtin_memcpy(&saved,v,sizeof(saved));
@@ -44,6 +54,21 @@ static int clone_packet(void){
 }
 #define CHECK(x) do {if(!(x))return __LINE__;}while(0)
 int main(void){
+    struct event pub = {.req={.op=9,.offset=1234}};
+    struct event retry = pub;
+    CHECK(admit(&pub,0,137)==1 && pub.req.op==1);
+    CHECK(admit(&retry,0,138)==0 && retry.req.op==9 && bpf_be64_to_cpu(retry.req.offset)==137);
+    struct xdp_md ctx={.data=(unsigned long)packet,.data_end=(unsigned long)(packet+123)};
+    packet[0]=2; packet[6]=4; packet[12]=8;
+    struct counters counters={};
+    struct cursor cursor={};
+    struct event fetch={.ip=bpf_htonl(0x0a000003),.port=bpf_htons(4000)};
+    struct mq_request req={.op=2,.wait_ms=bpf_htons(500)};
+    register_fetch(&ctx,&req,&fetch,0,&cursor,&counters);
+    CHECK(slots[0].ifindex==7 && slots[0].dmac[0]==4 && slots[0].smac[0]==2);
+    fetch.ip=bpf_htonl(0x0a000103);
+    register_fetch(&ctx,&req,&fetch,0,&cursor,&counters);
+    CHECK(!slots[1].ifindex);
     struct __sk_buff skb={.len=sizeof(packet)};
     CHECK(replicate(&skb)==-1);
     for(int n=2;n<=10;n++){

@@ -18,7 +18,7 @@ const volatile __u32 broker_ip;
 // 0 = broker, 1 = count/drop, 2 = same-interface echo.
 const volatile __u32 mode;
 struct counters {
-    __u64 requests, full;
+    __u64 requests, full, cached, unresolved, overflow, redirects;
 };
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -45,7 +45,9 @@ struct {
 } owners SEC(".maps");
 
 struct cursor {
-    __u64 next, padding[7];
+    __u64 next;
+    __u32 slots, rotation;
+    __u64 padding[6];
 };
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -74,11 +76,32 @@ struct mq_request {
     __u8 payload[64];
 } __attribute__((packed));
 
+#ifdef BROADCAST
+struct recipient {
+    __be32 ip;
+    __be16 port;
+    __be32 id;
+} __attribute__((packed));
+#endif
+
 struct event {
     __be32 ip;
     __be16 port;
     struct mq_request req;
+#ifdef BROADCAST
+    struct recipient sent[FANOUT];
+#else
+    __be32 sent_ip;
+    __be16 sent_port;
+    __be32 sent_id;
+#endif
 } __attribute__((packed));
+
+#ifdef LATENCY
+#include "latency.h"
+#else
+#include "live.h"
+#endif
 
 static __always_inline __u32 flow_hash(struct iphdr *ip, struct udphdr *udp)
 {
@@ -95,6 +118,9 @@ static __always_inline __u32 flow_hash(struct iphdr *ip, struct udphdr *udp)
 
 static __always_inline int process(struct xdp_md *ctx, int on_owner)
 {
+#ifdef LATENCY
+    __u64 start = on_owner ? 0 : bpf_ktime_get_ns();
+#endif
     void *end = (void *)(long)ctx->data_end;
     struct hdr_cursor cur = { .pos = (void *)(long)ctx->data };
     struct ethhdr *eth;
@@ -115,11 +141,23 @@ static __always_inline int process(struct xdp_md *ctx, int on_owner)
         return XDP_DROP;
 
     __u32 id = req->topic;
+#ifdef LATENCY
+    // Dedicated read-only workload. Never enqueue a publish into the fixture.
+    if (id || req->partition || req->op != 2 || req->wait_ms ||
+        bpf_be64_to_cpu(req->offset) >= RECORDS || ip->ihl != 5 ||
+        (eth->h_dest[0] & 1) || (eth->h_source[0] & 1))
+        return XDP_DROP;
+    struct sample_key key = sample_key(req, ip->saddr, udp->source);
+#endif
     struct topic_range *topic = bpf_map_lookup_elem(&topics, &id);
     if (!topic || !topic->count)
         return XDP_DROP;
     __u32 p = req->partition;
-    if (mode ? req->op == 8 : req->op == 1)
+    int publish = req->op == 1;
+#ifdef BROADCAST
+    publish |= req->op == 9;
+#endif
+    if (mode ? req->op == 8 : publish)
         p = flow_hash(ip, udp) % topic->count;
     else if (mode || req->op != 2 || p >= topic->count)
         return XDP_DROP;
@@ -153,12 +191,22 @@ static __always_inline int process(struct xdp_md *ctx, int on_owner)
     __u32 *owner = bpf_map_lookup_elem(&owners, &p);
     if (!owner)
         return XDP_DROP;
-    if (!on_owner)
+    if (!on_owner) {
+#ifdef LATENCY
+        struct timing t = { .start = start };
+        if (bpf_map_update_elem(&samples, &key, &t, BPF_NOEXIST))
+            return XDP_DROP;
+#endif
         return bpf_redirect_map(&targets, *owner, XDP_DROP);
+    }
 
     __u32 cpu = bpf_get_smp_processor_id();
     if (*owner != cpu)
         return XDP_DROP;
+#ifdef LATENCY
+    if (direct)
+        return forward_record(eth, ip, udp, req, &key);
+#endif
     struct cursor *cursor = bpf_map_lookup_elem(&offsets, &p);
     if (!cursor)
         return XDP_DROP;
@@ -170,17 +218,43 @@ static __always_inline int process(struct xdp_md *ctx, int on_owner)
         c->full++;
         return XDP_DROP;
     }
+    int action = XDP_DROP;
+#ifdef BROADCAST
+    __builtin_memset(e->sent, 0, sizeof(e->sent));
+#else
+    e->sent_ip = 0;
+    e->sent_port = 0;
+    e->sent_id = 0;
+#endif
     e->ip = ip->saddr;
     e->port = udp->source;
     __builtin_memcpy(&e->req, req, sizeof(*req));
     e->req.partition = local;
     // Only this CPU's CPUMAP thread writes the cursor. Reserve first.
-    if (req->op == 1) {
+    if (publish) {
+#ifdef BROADCAST
+        if (req->op == 9) {
+            int result = admit(e,p,cursor->next);
+            if (result <= 0) {
+                if (result == 0)
+                    bpf_ringbuf_submit(e,0);
+                else
+                    bpf_ringbuf_discard(e,0);
+                return XDP_DROP;
+            }
+        }
+#endif
         __u64 next = cursor->next++;
         e->req.offset = bpf_cpu_to_be64(next);
+#ifndef LATENCY
+        if (delivery && cursor->slots)
+            action = forward_live(eth, ip, udp, req, e, p, next, c, cursor);
+    } else if (delivery) {
+        register_fetch(ctx, req, e, p, cursor, c);
+#endif
     }
     bpf_ringbuf_submit(e, 0);
-    return XDP_DROP;
+    return action;
 }
 
 SEC("xdp")

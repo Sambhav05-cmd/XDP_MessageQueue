@@ -17,7 +17,11 @@ import (
 
 var modes = map[string]uint32{"broker": 0, "drop": 1, "echo": 2}
 
+var deliveries = map[string]uint32{"userspace": 0, "polling": 1, "registry": 2}
+
 type config struct {
+	Delivery   string `json:"delivery"`
+	LogFetches bool   `json:"log_fetches"`
 	DataDir    string `json:"data_dir"`
 	Interface  string `json:"interface"`
 	IP         string `json:"ip"`
@@ -29,7 +33,7 @@ type config struct {
 }
 
 func configuration(args []string) (config, error) {
-	c := config{DataDir: "data", Mode: "broker", Interval: 2000}
+	c := config{Delivery: "polling", DataDir: "../data", Mode: "broker", Interval: 2000}
 	if len(args) == 2 && args[0] == "-config" {
 		data, err := os.ReadFile(args[1])
 		if err != nil {
@@ -52,6 +56,9 @@ func configuration(args []string) (config, error) {
 			}
 			c.Partitions = append(c.Partitions, n)
 		}
+	}
+	if _, ok := deliveries[c.Delivery]; !ok {
+		return c, fmt.Errorf("delivery must be polling, registry or userspace")
 	}
 	if _, ok := modes[c.Mode]; !ok || c.DataDir == "" || c.Interval < 100 || c.Interval > 3600000 || len(c.Partitions) == 0 || c.Interface == "" || c.IP == "" {
 		return c, fmt.Errorf("usage: mqd -config mq.json or mqd INTERFACE LOCAL_IPV4 COUNT ... (mode broker/drop/echo, interval_ms 100..3600000)")
@@ -147,9 +154,9 @@ func placement(workers []workerInfo, cpus []int, rates []uint64, threshold uint6
 	return result
 }
 
-type counters struct{ Requests, Full uint64 }
+type counters struct{ Requests, Full, Cached, Unresolved, Overflow, Redirects uint64 }
 
-func monitor(stop <-chan os.Signal, stats *ebpf.Map, total int, workers []workerInfo, cpus []int, cfg config) {
+func monitor(stop <-chan os.Signal, stats *ebpf.Map, total int, workers []workerInfo, cpus []int, cfg config, fanout *ebpf.Map) {
 	prev := make([]counters, total)
 	rates := make([]uint64, total)
 	last := time.Now()
@@ -160,6 +167,9 @@ func monitor(stop <-chan os.Signal, stats *ebpf.Map, total int, workers []worker
 		case <-stop:
 			return
 		case <-ticker.C:
+			if fanout != nil {
+				reportFanout(fanout)
+			}
 			now := time.Now()
 			elapsed := now.Sub(last).Seconds()
 			last = now
@@ -171,11 +181,16 @@ func monitor(stop <-chan os.Signal, stats *ebpf.Map, total int, workers []worker
 				for _, v := range samples {
 					cur.Requests += v.Requests
 					cur.Full += v.Full
+					cur.Cached += v.Cached
+					cur.Unresolved += v.Unresolved
+					cur.Overflow += v.Overflow
+					cur.Redirects += v.Redirects
 				}
 				rates[i] = uint64(float64(cur.Requests-prev[i].Requests) / elapsed)
 				sum += cur.Requests - prev[i].Requests
 				if cur != prev[i] {
-					log.Printf("vpid=%d pps=%d ring_full=%d hot=%t", i, rates[i], cur.Full-prev[i].Full, cfg.Hot > 0 && rates[i] >= cfg.Hot)
+					log.Printf("vpid=%d pps=%d ring_full=%d hot=%t fib_cached=%d fib_miss=%d slots_full=%d xdp_redirects=%d", i, rates[i], cur.Full-prev[i].Full, cfg.Hot > 0 && rates[i] >= cfg.Hot,
+						cur.Cached-prev[i].Cached, cur.Unresolved-prev[i].Unresolved, cur.Overflow-prev[i].Overflow, cur.Redirects-prev[i].Redirects)
 				}
 				prev[i] = cur
 			}
@@ -189,4 +204,19 @@ func monitor(stop <-chan os.Signal, stats *ebpf.Map, total int, workers []worker
 			}
 		}
 	}
+}
+
+// Cumulative totals distinguish successful clone helper calls from Go replay.
+func reportFanout(m *ebpf.Map) {
+	type totals struct{ Batches, Copies, Failed, Missing uint64 }
+	var samples []totals
+	check(m.Lookup(uint32(0), &samples))
+	var sum totals
+	for _, v := range samples {
+		sum.Batches += v.Batches
+		sum.Copies += v.Copies
+		sum.Failed += v.Failed
+		sum.Missing += v.Missing
+	}
+	log.Printf("broadcast batches=%d kernel_copies=%d clone_errors=%d missing=%d", sum.Batches, sum.Copies, sum.Failed, sum.Missing)
 }
