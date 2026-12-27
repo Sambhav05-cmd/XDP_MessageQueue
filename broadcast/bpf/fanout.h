@@ -56,6 +56,7 @@ struct {
 
 struct totals {
     __u64 batches, copies, failed, missing;
+    __u64 publishes, owner, queued, duplicates;
 };
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);

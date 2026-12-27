@@ -208,7 +208,7 @@ func monitor(stop <-chan os.Signal, stats *ebpf.Map, total int, workers []worker
 
 // Cumulative totals distinguish successful clone helper calls from Go replay.
 func reportFanout(m *ebpf.Map) {
-	type totals struct{ Batches, Copies, Failed, Missing uint64 }
+	type totals struct{ Batches, Copies, Failed, Missing, Publishes, Owner, Queued, Duplicates uint64 }
 	var samples []totals
 	check(m.Lookup(uint32(0), &samples))
 	var sum totals
@@ -217,6 +217,10 @@ func reportFanout(m *ebpf.Map) {
 		sum.Copies += v.Copies
 		sum.Failed += v.Failed
 		sum.Missing += v.Missing
+		sum.Publishes += v.Publishes
+		sum.Owner += v.Owner
+		sum.Queued += v.Queued
+		sum.Duplicates += v.Duplicates
 	}
-	log.Printf("broadcast batches=%d kernel_copies=%d clone_errors=%d missing=%d", sum.Batches, sum.Copies, sum.Failed, sum.Missing)
+	log.Printf("broadcast batches=%d kernel_copies=%d clone_errors=%d missing=%d publish_rx=%d owner_rx=%d queued=%d duplicates=%d", sum.Batches, sum.Copies, sum.Failed, sum.Missing, sum.Publishes, sum.Owner, sum.Queued, sum.Duplicates)
 }

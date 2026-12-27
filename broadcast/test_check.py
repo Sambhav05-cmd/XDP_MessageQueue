@@ -15,7 +15,8 @@ class BroadcastCheck(unittest.TestCase):
                 for _ in range(5):
                     buf, peer = sock.recvfrom(2048)
                     op, _, _, ident, offset, _, payload = WIRE.unpack(buf)
-                    if op == 1:
+                    if op == 9:
+                        self.assertGreater(offset, 0)
                         sock.sendto(WIRE.pack(3, 0, 0, ident, 15+ident, 0, b""), peer)
                         if ident == 2:
                             for dst, rid in consumers.items():

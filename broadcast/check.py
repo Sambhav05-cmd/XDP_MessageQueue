@@ -18,11 +18,25 @@ def endpoint(host, port):
 
 
 def publish(sock, ident, payload):
-    sock.send(WIRE.pack(1, 0, 0, ident, 0, 0, payload))
-    status, part, _, rid, offset, topic, _ = WIRE.unpack(sock.recv(2048))
-    if (status, part, rid, topic) != (3, 0, ident, 0):
-        raise ValueError("missing publish ACK or wrong partition")
-    return offset
+    token = int.from_bytes(os.urandom(8), "big") or 1
+    packet = WIRE.pack(9, 0, 0, ident, token, 0, payload)
+    for attempt in range(4):
+        sock.send(packet)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            sock.settimeout(max(.001, deadline - time.monotonic()))
+            try:
+                status, part, _, rid, offset, topic, _ = WIRE.unpack(sock.recv(2048))
+            except socket.timeout:
+                break
+            if rid != ident:
+                continue
+            if (status, part, topic) != (3, 0, 0):
+                raise ValueError("unexpected ACK or wrong partition")
+            return offset
+        if attempt < 3:
+            print(f"retrying publish id={ident}", flush=True)
+    raise TimeoutError(f"publish id={ident} ACK timeout after four attempts")
 
 
 def check(host, n, port=9092):

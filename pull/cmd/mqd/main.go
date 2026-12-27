@@ -159,7 +159,9 @@ func main() {
 	defer sock.Close()
 	send := func(peer netip.AddrPort, f frame) {
 		if _, err := sock.WriteToUDPAddrPort(f[:], peer); err != nil {
-			log.Print(err)
+			log.Printf("UDP send failed peer=%s status=%d id=%d err=%v", peer, f[0], order.Uint32(f[4:]), err)
+		} else if brokerObject == "broadcast.o" && cfg.LogFetches && f[0] == 3 {
+			log.Printf("publish synced ACK sent peer=%s id=%d offset=%d", peer, order.Uint32(f[4:]), order.Uint64(f[8:]))
 		}
 	}
 	spec, err := ebpf.LoadCollectionSpec(brokerObject)

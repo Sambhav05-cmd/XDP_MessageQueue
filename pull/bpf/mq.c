@@ -167,6 +167,16 @@ static __always_inline int process(struct xdp_md *ctx, int on_owner)
     struct counters *c = bpf_map_lookup_elem(&stats, &p);
     if (!c)
         return XDP_DROP;
+#ifdef BROADCAST
+    __u32 zero = 0;
+    struct totals *trace = bpf_map_lookup_elem(&fanout_stats, &zero);
+    if (trace && publish) {
+        if (on_owner)
+            trace->owner++;
+        else
+            trace->publishes++;
+    }
+#endif
     if (!on_owner)
         c->requests++;
     if (mode == 1)
@@ -236,13 +246,20 @@ static __always_inline int process(struct xdp_md *ctx, int on_owner)
         if (req->op == 9) {
             int result = admit(e,p,cursor->next);
             if (result <= 0) {
-                if (result == 0)
+                if (result == 0) {
+                    if (trace)
+                        trace->duplicates++;
                     bpf_ringbuf_submit(e,0);
+                }
                 else
                     bpf_ringbuf_discard(e,0);
                 return XDP_DROP;
             }
         }
+#endif
+#ifdef BROADCAST
+        if (trace)
+            trace->queued++;
 #endif
         __u64 next = cursor->next++;
         e->req.offset = bpf_cpu_to_be64(next);
